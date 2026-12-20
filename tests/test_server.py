@@ -1439,7 +1439,9 @@ def test_a_conversation_opened_while_the_model_writes_has_the_reply_so_far(clien
     assert [e["delta"] for e in c.replay_after(seq)] == ["a reply"]      # what follows, neither lost nor repeated
     assert opened()[0] == "Half of a reply"
     c.agent.items.append({"role": "assistant", "content": "Half of a reply"})
-    assert opened()[0] == ""                                             # in the conversation now
+    assert opened()[0] == "Half of a reply"      # in memory, but history is read from the journal
+    c.agent.journal("assistant", text="Half of a reply")
+    assert opened()[0] == ""
     c.observe("model_call", {"turn": 1})
     say("Cut off")
     c.emit({"type": "turn_end", "status": "error", "summary": "no connection"})
@@ -1470,3 +1472,38 @@ def test_reply_finishing_while_reading_history_is_in_the_snapshot_or_the_replay(
     replay = c.replay_after(data["seq"])
     suffix = "".join(e["delta"] for e in replay if e["type"] == "text")
     assert "".join(answers) + data["said"] + suffix == "Complete answer"
+
+
+@pytest.mark.parametrize("query", ["?history=recent", ""])
+def test_opening_before_the_assistant_record_is_written_keeps_the_stream(project, monkeypatch, query):
+    answer = "A reply in transit"
+    model = FakeResponses([[say(answer)]])
+    session.save_setting("api_base", model.url)
+    session.set_trust(project.hub.cwd, True)
+    c = project.hub.create(project.hub.cwd)
+    path = f"/api/sessions/{c.dir.name}{query}"
+    entered, release = threading.Event(), threading.Event()
+    journal = c.agent.journal
+
+    def paused(kind, **fields):
+        if kind == "assistant":
+            entered.set()
+            release.wait(10)
+        journal(kind, **fields)
+
+    monkeypatch.setattr(c.agent, "journal", paused)
+    try:
+        c.send("A question")
+        assert entered.wait(5)
+        status, data = project.request(path)
+        assert status == 200
+        assert data["said"] == answer
+        assert not any(e["type"] == "assistant" for e in data["history"])
+    finally:
+        release.set()
+        c.worker.join(5)
+        model.close()
+    assert not any(e["type"] == "text" for e in c.replay_after(data["seq"]))
+    saved = project.request(path)[1]
+    assert not saved["said"]
+    assert [e["text"] for e in saved["history"] if e["type"] == "assistant"] == [answer]

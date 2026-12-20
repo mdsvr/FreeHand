@@ -336,6 +336,7 @@ class Controller:
         self.titling = False
         self.asked_at = 0.0                               # when the person last sent a message that started a turn
         self._said, self._said_at = "", -1                # the reply being streamed, and the items before it
+        self._reply_start = 0                             # journal offset before the current call
         # Another Freehand process (the terminal, a second server) may run a turn of this session: it holds the
         # session's lock, and what it does goes into the journal. A watcher follows it for the page.
         self.elsewhere = self.locked_elsewhere()
@@ -390,6 +391,23 @@ class Controller:
             except Exception:  # noqa: BLE001  (an interface that went away must not stop the turn)
                 pass
 
+    def _reply_written(self, start: int, size: int) -> bool:
+        # The agent appends to items before writing the assistant record. Only the latter is visible to history.
+        if size <= start:
+            return False
+        with (self.dir / "log" / "journal.jsonl").open("rb") as stream:
+            stream.seek(start)
+            while stream.tell() < size:
+                line = stream.readline(size - stream.tell())
+                if not line:
+                    break
+                try:
+                    if json.loads(line).get("kind") == "assistant":
+                        return True
+                except ValueError:
+                    continue  # a partial record is not visible to history either
+        return False
+
     def opening_history(self, recent: bool) -> dict[str, Any] | None:
         # A reply can move from the live buffer to the journal while a page is being read. Retry that handoff,
         # not every text delta, and never hold the stream lock during disk I/O.
@@ -399,8 +417,9 @@ class Controller:
             if page is None:
                 return None
             with self.lock:
-                said = self._said if len(self.agent.items) == self._said_at else ""
-                seq = self.seq
+                said, start, seq = self._said, self._reply_start, self.seq
+            if said and self._reply_written(start, size):
+                said = ""
             if size == self._journal_size():
                 return {**page, "said": said, "seq": seq}
         return None
@@ -552,7 +571,10 @@ class Controller:
 
     def observe(self, kind: str, data: dict[str, Any]) -> None:
         if kind == "model_call":
-            self._said, self._said_at = "", len(self.agent.items)
+            start = self._journal_size()
+            with self.lock:
+                self._said, self._said_at = "", len(self.agent.items)
+                self._reply_start = start
             self.emit({"type": "model_call", "turn": data.get("turn")})
         elif kind == "stream":
             if self.retry:
