@@ -979,7 +979,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
             else:
                 page = {"history": history(c.dir)}
-            self.json({"state": c.state(), **page,
+            self.json({"state": c.state(), **page, **c.live(),
                        "asset_ticket": hub.issue_ticket(f"/api/sessions/{parts[2]}/"),
                        "asset_ticket_expires_in": TICKET_TTL_S})
         elif len(parts) == 5 and parts[:2] == ["api", "sessions"] and parts[3] in ("images", "queued-images"):

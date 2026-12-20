@@ -376,6 +376,10 @@ class Controller:
                 self.transport_notice = dict(event)
             elif kind in ("model_call", "turn_end"):
                 self.transport_notice = None
+            if kind == "text":                        # with its number, for a page that opens between two of them
+                self._said += event["delta"]
+            elif kind == "turn_end":
+                self._said = ""
             self.seq += 1
             event = {**event, "seq": self.seq}
             self.buffer.append(event)
@@ -385,6 +389,12 @@ class Controller:
                 listener(event)
             except Exception:  # noqa: BLE001  (an interface that went away must not stop the turn)
                 pass
+
+    def live(self) -> dict[str, Any]:
+        """For a page that opens while the model writes: the reply so far, which the journal does not have yet, and the
+        number of the last event in it, to follow from there."""
+        with self.lock:
+            return {"said": self._said if len(self.agent.items) == self._said_at else "", "seq": self.seq}
 
     def replay_after(self, last_seq: int) -> list[dict[str, Any]] | None:
         """Events emitted after *last_seq* when still in the ring buffer, or None if the gap is too old."""
@@ -540,7 +550,6 @@ class Controller:
                 self.emit({"type": "retry_end"})
             event, d = data["event"], data["data"]
             if event == "response.output_text.delta":
-                self._said += d.get("delta", "")
                 self.emit({"type": "text", "delta": d.get("delta", "")})
             elif event == "response.reasoning_summary_text.delta":
                 self.emit({"type": "reasoning", "delta": d.get("delta", "")})

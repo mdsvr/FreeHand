@@ -3770,6 +3770,10 @@ async function openSession(id, carry = false) {
   setState(null);
   drawHistory(data.history, atWork(data.state), data.older, data.previews);
   setState(data.state);
+  if (data.said) {                                    // the reply being written: what there is of it is simply there
+    show({ type: "text", delta: data.said });
+    view.text.shown = view.text.raw.length;
+  }
   window.freehandSuggestions?.resume();
   // Focus the loaded conversation now, not after the stream handshake: the person may navigate while it connects.
   if (typeof document === "undefined" || document.activeElement === focusStart
@@ -3784,7 +3788,7 @@ async function openSession(id, carry = false) {
   if (!current()) return false;
   refreshChanged();
   await new Promise((resolve) => {                // the stream is listening before anything is sent to the session
-    const stream = new EventSource(authURL(`/api/sessions/${id}/events`));
+    const stream = new EventSource(authURL(`/api/sessions/${id}/events?after=${data.seq}`));
     view.stream = stream;
     const ready = () => {
       if (sessionReady === ready) sessionReady = null;

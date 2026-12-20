@@ -1417,3 +1417,30 @@ def test_identical_followups_deliver_with_their_own_ids_and_empty_the_queue(proj
     assert [e["queue_id"] for e in seen if e["type"] == "user"] == ids
     assert c.state()["queued_messages"] == []
     assert not c.queued and not c.deferred
+
+
+def test_a_conversation_opened_while_the_model_writes_has_the_reply_so_far(client):
+    sid = client.request("/api/sessions", {"project": None})[1]["id"]
+    c = client.hub.controller(sid)
+
+    def opened():
+        data = client.request(f"/api/sessions/{sid}")[1]
+        return data["said"], data["seq"]
+
+    def say(text):
+        c.observe("stream", {"event": "response.output_text.delta", "data": {"delta": text}})
+
+    assert opened() == ("", c.seq)
+    c.observe("model_call", {"turn": 1})
+    say("Half of ")
+    said, seq = opened()
+    assert said == "Half of "
+    say("a reply")
+    assert [e["delta"] for e in c.replay_after(seq)] == ["a reply"]      # what follows, neither lost nor repeated
+    assert opened()[0] == "Half of a reply"
+    c.agent.items.append({"role": "assistant", "content": "Half of a reply"})
+    assert opened()[0] == ""                                             # in the conversation now
+    c.observe("model_call", {"turn": 1})
+    say("Cut off")
+    c.emit({"type": "turn_end", "status": "error", "summary": "no connection"})
+    assert opened()[0] == ""                                             # not a reply being written any more

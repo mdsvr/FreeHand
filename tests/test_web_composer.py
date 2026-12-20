@@ -418,3 +418,33 @@ def test_withdrawal_during_navigation_restores_the_original_conversation_draft(p
         assert not controller.deferred
     finally:
         page.eval("api=originalWithdrawalApi")
+
+
+def say(controller, text):
+    controller.observe("stream", {"event": "response.output_text.delta", "data": {"delta": text}})
+
+
+def test_reopening_a_conversation_shows_the_reply_from_its_start(page, queued_session):
+    controller = queued_session
+    sid = json.dumps(controller.dir.name)
+    controller.observe("model_call", {"turn": 1})
+    say(controller, "One, ")
+    page.eval("clearSession()")
+    say(controller, "two, ")
+    # more of it comes after the conversation was read and before the page listens
+    page.eval("window.readApi = api; api = async (path, body) => { const data = await readApi(path, body); "
+              "if (path.includes('?history=recent')) await new Promise(resolve => window.releaseRead = resolve); "
+              f"return data; }}; void openSession({sid})")
+    page.wait_for("typeof releaseRead === 'function'")
+    say(controller, "three, ")
+    page.eval("api = readApi; releaseRead()")
+    page.wait_for(f"view.session === {sid} && view.stream?.readyState === 1")
+    say(controller, "four")
+    shown = "[...document.querySelectorAll('#log .say')].map(n => n.textContent.trim()).slice(-1)[0]"
+    page.wait_for(f"{shown} === 'One, two, three, four'")
+    # once it is in the conversation, reopening shows it once
+    controller.agent.items.append({"role": "assistant", "content": "One, two, three, four"})
+    controller.agent.journal("assistant", text="One, two, three, four")
+    page.eval(f"clearSession(); openSession({sid}).then(() => true)")
+    assert page.eval("[...document.querySelectorAll('#log .say')]"
+                     ".filter(n => n.textContent.includes('One, two')).length") == 1
