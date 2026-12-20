@@ -390,11 +390,20 @@ class Controller:
             except Exception:  # noqa: BLE001  (an interface that went away must not stop the turn)
                 pass
 
-    def live(self) -> dict[str, Any]:
-        """For a page that opens while the model writes: the reply so far, which the journal does not have yet, and the
-        number of the last event in it, to follow from there."""
-        with self.lock:
-            return {"said": self._said if len(self.agent.items) == self._said_at else "", "seq": self.seq}
+    def opening_history(self, recent: bool) -> dict[str, Any] | None:
+        # A reply can move from the live buffer to the journal while a page is being read. Retry that handoff,
+        # not every text delta, and never hold the stream lock during disk I/O.
+        for _ in range(3):
+            size = self._journal_size()
+            page = self.history_index.page(self.dir) if recent else {"history": history(self.dir)}
+            if page is None:
+                return None
+            with self.lock:
+                said = self._said if len(self.agent.items) == self._said_at else ""
+                seq = self.seq
+            if size == self._journal_size():
+                return {**page, "said": said, "seq": seq}
+        return None
 
     def replay_after(self, last_seq: int) -> list[dict[str, Any]] | None:
         """Events emitted after *last_seq* when still in the ring buffer, or None if the gap is too old."""

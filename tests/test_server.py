@@ -16,7 +16,7 @@ import pytest
 from fake_providers import FakeChat
 from fakes import FakeResponses, call, say
 from repl_driver import wait_until
-from freehand import server, session
+from freehand import control, server, session
 
 
 class Client:
@@ -1444,3 +1444,29 @@ def test_a_conversation_opened_while_the_model_writes_has_the_reply_so_far(clien
     say("Cut off")
     c.emit({"type": "turn_end", "status": "error", "summary": "no connection"})
     assert opened()[0] == ""                                             # not a reply being written any more
+
+
+@pytest.mark.parametrize("query", ["?history=recent", ""])
+def test_reply_finishing_while_reading_history_is_in_the_snapshot_or_the_replay(client, monkeypatch, query):
+    sid = client.request("/api/sessions", {"project": None})[1]["id"]
+    c = client.hub.controller(sid)
+    c.observe("model_call", {"turn": 1})
+    c.observe("stream", {"event": "response.output_text.delta", "data": {"delta": "Complete answer"}})
+    target, name = (c.history_index, "page") if query else (control, "history")
+    read = getattr(target, name)
+
+    def finish_after_read(*args, **kwargs):
+        result = read(*args, **kwargs)
+        monkeypatch.setattr(target, name, read)
+        c.agent.items.append({"role": "assistant", "content": "Complete answer"})
+        c.agent.journal("assistant", text="Complete answer")
+        c.emit({"type": "turn_end", "status": "replied", "summary": ""})
+        return result
+
+    monkeypatch.setattr(target, name, finish_after_read)
+    data = client.request(f"/api/sessions/{sid}{query}")[1]
+    assert getattr(target, name) == read
+    answers = [e["text"] for e in data["history"] if e["type"] == "assistant"]
+    replay = c.replay_after(data["seq"])
+    suffix = "".join(e["delta"] for e in replay if e["type"] == "text")
+    assert "".join(answers) + data["said"] + suffix == "Complete answer"
