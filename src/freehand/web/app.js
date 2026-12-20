@@ -3645,6 +3645,23 @@ for (const images of Object.values(draftImages)) {
 const draftKey = () => view.session || `new:${view.cwd || ""}`;
 let draftTimer = 0;
 const draftsTouched = new Set();                      // only these are this tab's to write: another tab has its own
+// The same for attachments. Their lists change in place, and a file's preview is added to it later, so what tells is a
+// copy of them as this tab last loaded or saved them.
+const copyAttachments = (all) => Object.fromEntries(
+  Object.entries(all).map(([key, list]) => [key, list.map((item) => ({ ...item }))]));
+const attachmentsSaved = { "freehand.draftImages": copyAttachments(draftImages),
+                           "freehand.draftFiles": copyAttachments(draftFiles) };
+function saveAttachments(name, all) {
+  const before = attachmentsSaved[name], now = copyAttachments(all);
+  const same = (a = [], b = []) => a.length === b.length
+    && a.every((item, i) => Object.keys({ ...item, ...b[i] }).every((k) => item[k] === b[i][k]));
+  const changed = Object.keys({ ...before, ...now }).filter((key) => !same(before[key], now[key]));
+  attachmentsSaved[name] = now;
+  if (!changed.length) return;
+  const stored = recall(name, {});
+  for (const key of changed) { if (now[key]?.length) stored[key] = now[key]; else delete stored[key]; }
+  keep(name, stored);
+}
 function saveDrafts() {
   clearTimeout(draftTimer);
   try {
@@ -3654,8 +3671,8 @@ function saveDrafts() {
     const keys = Object.keys(stored);
     for (const key of keys.slice(0, Math.max(0, keys.length - 40))) delete stored[key];   // bounded
     localStorage.setItem("freehand.drafts", JSON.stringify(stored));
-    keep("freehand.draftImages", draftImages);
-    keep("freehand.draftFiles", draftFiles);
+    saveAttachments("freehand.draftImages", draftImages);
+    saveAttachments("freehand.draftFiles", draftFiles);
   } catch { /* full or private */ }
 }
 addEventListener("storage", (event) => {               // typed in another tab: known here, for a switch to it
