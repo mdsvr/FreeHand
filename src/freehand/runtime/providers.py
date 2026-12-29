@@ -228,6 +228,8 @@ class Responses:
     """OpenAI Responses API (also the ChatGPT sign-in route). The transcript is the `input` item list."""
 
     name = RESPONSES
+    PERSISTENT_MODELS = {"gpt-6.3-astra"}
+    TIMING = ("reasoning_deadline", "current_time_reminder", "clock_call", "clock_call_output")
     api_base = "https://api.openai.com/v1"
     api_key_env = "OPENAI_API_KEY"
     image_part = "an input_image part"
@@ -273,8 +275,11 @@ class Responses:
             elif t == "message" and it.get("role") == "user":     # steered in mid-turn: the person's words
                 kept.append(it)
             elif t == "message":
-                kept.append({"type": "message", "role": it.get("role", "assistant"), "id": it.get("id"),
-                             "content": it.get("content", [])})
+                msg = {"type": "message", "role": it.get("role", "assistant"), "id": it.get("id"),
+                       "content": it.get("content", [])}
+                if isinstance(it.get("phase"), str) and it["phase"]:
+                    msg["phase"] = it["phase"]
+                kept.append(msg)
                 text += _text(it.get("content"))
             elif t == "function_call":
                 kept.append({k: it[k] for k in ("type", "id", "call_id", "name", "arguments") if k in it})
@@ -310,6 +315,26 @@ class Responses:
         items[:] = kept
         return removed
 
+    @staticmethod
+    def prune_transformations(items: list[dict[str, Any]], entries: list[Any],
+                              keep_ids: set[str] | None = None) -> int:
+        """Drop reasoning items the API already removed from the request (prefix or organization mismatch)."""
+        removed_ids = {
+            e["id"] for e in entries
+            if isinstance(e, dict) and e.get("type") == "reasoning" and e.get("action") == "removed"
+            and isinstance(e.get("id"), str) and e["id"]
+        }
+        if keep_ids:
+            removed_ids -= keep_ids
+        if not removed_ids:
+            return 0
+        kept = [it for it in items
+                if not (isinstance(it, dict) and it.get("type") == "reasoning" and it.get("id") in removed_ids)]
+        dropped = len(items) - len(kept)
+        if dropped:
+            items[:] = kept
+        return dropped
+
     # Output items go back without their IDs: with store=false nothing refers to them, and an
     # upstream that pools connections rejects an ID minted on another connection
     # ("input item ID does not belong to this connection", 2 of 6 replays of one request, 0 of 6 without IDs).
@@ -324,9 +349,11 @@ class Responses:
 
     def body(self, agent: Any, plan: bool) -> dict[str, Any]:
         cfg = agent.cfg
-        items = [{k: v for k, v in it.items() if k != "id"} if it.get("type") in self.UNSENT_ID and "id" in it else it
-                 for it in self.sendable(imagefiles.outgoing(agent, self.name))]
         effort = cfg.get("reasoning_effort") or "medium"
+        persistent = effort == "persistent"
+        items = [{k: v for k, v in it.items() if k != "id"} if it.get("type") in self.UNSENT_ID and "id" in it else it
+                 for it in self.sendable(imagefiles.outgoing(agent, self.name))
+                 if persistent or it.get("type") not in self.TIMING]
         body: dict[str, Any] = {
             "model": deployment(cfg["model"], cfg.get("accounts")), "instructions": agent.prompt, "input": items, "tools": agent.tools,
             "parallel_tool_calls": bool(cfg.get("parallel_tool_calls", True)),
@@ -334,9 +361,22 @@ class Responses:
             "store": False, "include": ["reasoning.encrypted_content"],
             "stream": bool(cfg.get("stream", True)) or plan,       # a ChatGPT sign-in requires streaming
         }
+        # Astra renders top-level instructions after the last cacheable message. Keep the prefix off the transcript.
+        if (body["model"] == "gpt-6.3-astra" and agent.prompt and not cfg.get("gateway")
+                and str(cfg.get("api_base", self.api_base)).rstrip("/") == self.api_base
+                and not persistent and not getattr(agent, "_compacting", False)):
+            items.insert(0, self.note(agent.prompt))
+            body["instructions"] = ""
+        if persistent:
+            # A separate summary request must not start its own clock. The task replays its original cutoff.
+            if getattr(agent, "_compacting", False):
+                body.pop("reasoning")
+            else:
+                body["reasoning"] = {"experimental": {"persistent": {"deadline": "24h"}}}
+                body["tools"] = [*agent.tools, {"type": "clock"}]
         if cfg.get("service_tier") is not None:
             body["service_tier"] = cfg["service_tier"]
-        if cfg.get("reasoning_summary"):
+        if cfg.get("reasoning_summary") and "reasoning" in body:
             body["reasoning"]["summary"] = cfg["reasoning_summary"]
         if cfg.get("prompt_cache_key", True):
             body["prompt_cache_key"] = agent.meta["session_id"]
@@ -871,6 +911,7 @@ class _ChatCallAssembler:
         self._slots: list[tuple[tuple[int, int], dict[str, Any]]] = []
         self._by_index: dict[int, dict[str, Any]] = {}
         self._by_id: dict[str, dict[str, Any]] = {}
+        self._reused: set[int] = set()
         self._last: dict[str, Any] | None = None
 
     @staticmethod
@@ -903,10 +944,19 @@ class _ChatCallAssembler:
         return slot
 
     def _pick_slot(self, idx: int | None, tc_id: str | None, fn_name: str) -> dict[str, Any]:
+        # A continuation without an ID must not complete a different parallel command by accident.
+        if not tc_id and len(self._slots) > 1 and (idx is None or idx in self._reused):
+            pending = [slot for (index, _), slot in self._slots if (idx is None or index == idx)
+                       and not self._complete_json(slot["function"]["arguments"])]
+            if len(pending) > 1:
+                raise StreamInterrupted("ambiguous tool-call continuation without a unique index or ID")
+            if pending:
+                return pending[0]
         if idx is not None:
             existing = self._by_index.get(idx)
             if existing is not None:
                 if tc_id and existing["id"] and tc_id != existing["id"]:
+                    self._reused.add(idx)
                     # Reused index with a new id (e.g. Ollama legacy path): start a separate call unless seen.
                     slot = self._by_id.get(tc_id) or self._new_slot(idx, tc_id)
                     self._by_index[idx] = slot
@@ -1609,6 +1659,7 @@ class Anthropic:
     def send(self, agent: Any, token: str | None, kind: str) -> dict[str, Any]:
         try:
             import anthropic
+            import httpx2
         except ImportError:
             raise HTTPStatusError(400, json.dumps({"error": {"message": "the Anthropic provider needs the anthropic "
                                                              "package: pip install anthropic"}})) from None
@@ -1652,8 +1703,11 @@ class Anthropic:
             agent._check_cancel()
             cause = f" ({exc.__cause__})" if exc.__cause__ else ""     # "Connection refused" is said only there
             raise ConnectionError(f"Anthropic API connection failed: {exc}{cause}") from None
-        except Exception:
+        except Exception as exc:
             agent._check_cancel()                 # a stream closed by cancel() surfaces as some transport error
+            # Once the SDK has returned the stream, its reads can fail without an APIConnectionError wrapper.
+            if isinstance(exc, (httpx2.ReadError, httpx2.ReadTimeout, httpx2.RemoteProtocolError)):
+                raise StreamInterrupted(f"{type(exc).__name__}: {exc}") from None
             raise
         finally:
             try:

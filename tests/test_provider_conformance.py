@@ -307,3 +307,15 @@ def test_chat_fallback_tool_call_ids_never_collide_streamed_or_non_streamed():
     _, digested_calls, _ = chat.digest(non_streamed)
     assert [c["call_id"] for c in digested_calls] == ["call_1", "call_2"]
 
+
+@pytest.mark.parametrize("index", [None, 0])
+def test_chat_stream_rejects_ambiguous_parallel_continuation(index):
+    agent = _dummy_agent("qwen3-coder", "http://127.0.0.1:11434/v1")
+    starts = [{"id": name, "index": index, "function": {"name": "bash", "arguments": '{"command":'}}
+              for name in ("left", "right")]
+    tail = {"index": index, "function": {"arguments": '"a"}'}}
+    with pytest.raises(providers.StreamInterrupted, match="ambiguous tool-call"):
+        providers.Chat().read_stream(_chat_sse([
+            {"choices": [{"delta": {"tool_calls": starts}}]},
+            {"choices": [{"delta": {"tool_calls": [tail]}, "finish_reason": "tool_calls"}]},
+        ]), agent)
